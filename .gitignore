@@ -1,0 +1,7 @@
+# Credentials: copy Secrets.example.h to Secrets.h and keep it out of git.
+Secrets.h
+
+# Never publish firmware dumps: they hold Wi-Fi settings, device IDs and cloud keys.
+*.bin
+*.elf
+*.map
