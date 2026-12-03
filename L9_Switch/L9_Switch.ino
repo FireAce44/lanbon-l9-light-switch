@@ -3,6 +3,16 @@
  * board L9-HS_CB V3.3 20250319; some units also carry a Tuya T1 module, which this firmware only listens to).
  * LCD, touch, backlight, radar, power-meter pulses, relay lines, timer, Sens On, lock, web page, remote flash.
  *
+ * ONE BUILD FOR BOTH BOARD VARIANTS. The two units we dumped differ in their presence radar:
+ *   - a plain radar whose presence output on GPIO 15 works as it is (older stock firmware v1.5.8), and
+ *   - one whose stock firmware (v1.5.27) first tries an I2C radar ("XBR", address 0x71 on the touch bus) and only
+ *     then falls back to the UART radar. Left unprogrammed, that radar holds GPIO 15 at one level, so "motion"
+ *     stays on and never reacts.
+ * At boot xbrInit() probes 0x71. If it answers, the stock register sequence is written and presence is read from
+ * GPIO 15 as before; if nothing answers, nothing is written and the plain pin is used. The web page's Presence
+ * card and the state JSON ("radar") say which one a unit chose. Where every number came from:
+ * I2C-radar-findings.md. Worked on all three units we have; the register meanings beyond the stock sequence are unknown.
+ *
  * BOARD:   Tools > Board > "ESP32 Wrover Module", core 3.3.12, Upload Speed 115200.
  * CONSOLE: no USB serial (SERIAL_CONSOLE 0, see the Log block below). Messages go to a log on the web page and the
  *          commands (`help` lists them) are typed in its "Log & console" card. For the bench with the USB chip
@@ -43,7 +53,7 @@
  *
  * WHAT IS PROVEN AND WHAT IS NOT:
  *   - The numbers above are exactly what the stock firmware passes to its drivers. Screen, touch, backlight
- *     and the presence radar were seen working on two units; the relay switched on the unit it was tried on.
+ *     and the presence radar were seen working on three units; the relay switched on the units it was tried on.
  *   - The radar identity is inferred from names ("hciModule", power / gain / delta params).
  *   - Which K pad (K1..K3) GPIO 32 and 33 reach is not traced. The stock code picks one of several
  *     relay behaviours from a variant byte, so GPIO 33 may be unused on a 1-load L9.
@@ -65,7 +75,7 @@
 #include <Fonts/FreeSans9pt7b.h>
 #include "esp_system.h"
 
-#define FW_NAME "L9 Switch 0.5 (no serial, web log)"
+#define FW_NAME "L9 0.6 (both variants: I2C radar if present, no serial, web log)"
 
 // ---------------------------------------------------------------------------------------------
 // Log. There is no USB serial any more (the USB-UART chip is removed once the unit is installed), so every
@@ -75,7 +85,7 @@
 //   then floats, and a command parser reading line noise is the one thing that must not be listening.
 //   SERIAL_CONSOLE 1 (bench, USB chip fitted) also mirrors the log to the port at 115200 and reads commands
 //   from it, as before.
-// Safe from more than one task: the ring is only touched inside a short critical section.
+// Safe from two tasks (the Pi heartbeat task logs too): the ring is only touched inside a short critical section.
 // ---------------------------------------------------------------------------------------------
 #define SERIAL_CONSOLE 0
 
@@ -501,6 +511,92 @@ static void printCap(const char* name, Cap& c) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// I2C presence radar ("XBR"), found in Device 1's stock firmware (hciProcessTask @ 0x400E4E8C, init @ 0x400E5734).
+// It shares the touch bus (SDA 4 / SCL 0, 100 kHz) at 7-bit address 0x71 and has to be programmed before its
+// presence output, the same GPIO 15 the UART radar uses, means anything. Everything here is the stock's own
+// sequence: identity check (write 0xC0 to register 35, read it back, 40 tries), fixed registers, the hold time in
+// registers 31/30/29, more fixed registers, then threshold (24 low byte, 25 high byte) and light threshold (14).
+// Stock default parameters: threshold 0x0300, light threshold 0xFF, hold 2 s (N = 20, hold = 100 * N ms).
+// NOT implemented: the stock's extra block for a threshold of 255 or less (registers 119..122 and 118); the
+// default path never uses it, so `xbr th` only accepts 256 and up.
+// Runs from the loop task only (setup / loop / web handlers), the same task that polls the touch chip, so the
+// bus needs no lock. A unit without this radar does not answer at 0x71 and xbrInit() just says so.
+// ---------------------------------------------------------------------------------------------
+static const uint8_t XBR_ADDR = 0x71;
+struct XbrReg { uint8_t reg, val; };
+static const XbrReg XBR_HEAD[] = {{2, 0x8C}, {3, 0x30}, {4, 0xA0}, {28, 0x55}, {11, 0x12}, {42, 0x0C}, {17, 0x85}, {18, 0x10}};
+static const XbrReg XBR_TAIL[] = {{32, 0x00}, {33, 0xFA}, {34, 0x00}, {36, 0x60}, {24, 0x00}, {25, 0x80}, {26, 0x00}, {27, 0x02}, {19, 0x61}};
+static bool xbrFound = false;          // answered the identity check
+static bool xbrReady = false;          // every register write of the sequence was accepted
+static uint16_t xbrTh = 0x0300;        // stock gain index 4; 0x0600 is index 5 and up (less sensitive)
+static uint8_t xbrLight = 0xFF;        // register 14, stock default
+static uint8_t xbrHoldN = 20;          // hold time = 100 * N ms; the radar keeps its output high this long after motion
+
+static bool xbrWrite(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(XBR_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  return Wire.endTransmission() == 0;
+}
+
+static bool xbrRead(uint8_t reg, uint8_t* v) {
+  Wire.beginTransmission(XBR_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;                 // repeated start, as the stock's write-read does
+  if (Wire.requestFrom((uint8_t)XBR_ADDR, (size_t)1) != 1) return false;
+  *v = Wire.read();
+  return true;
+}
+
+static void xbrStatus() {
+  dlog.printf("xbr: found %d, ready %d | th 0x%04X, light %u, hold %u ms | presence GPIO%d = %s\n", xbrFound, xbrReady,
+                (unsigned)xbrTh, (unsigned)xbrLight, (unsigned)xbrHoldN * 100, PIN_RADAR_OUT,
+                digitalRead(PIN_RADAR_OUT) ? "HIGH" : "low");
+  if (!xbrFound) return;
+  static const uint8_t regs[] = {35, 24, 25, 14, 31, 30, 29};
+  dlog.print(F("xbr regs (hex):"));
+  for (uint8_t i = 0; i < sizeof(regs); i++) {
+    uint8_t v = 0;
+    if (xbrRead(regs[i], &v)) dlog.printf(" %02X=%02X", regs[i], v);
+    else dlog.printf(" %02X=??", regs[i]);
+  }
+  dlog.println();
+}
+
+// Which radar this unit is using, for the web page and the Pi: "i2c" (found and programmed), "i2c-fail" (found, a
+// register write failed) or "uart" (nothing at 0x71: the plain presence pin, as on Device 2).
+static const char* radarKind() { return xbrReady ? "i2c" : (xbrFound ? "i2c-fail" : "uart"); }
+
+// One-address probe: does anything acknowledge 0x71? Nothing is written to a unit that says no.
+static bool xbrAcks() {
+  Wire.beginTransmission(XBR_ADDR);
+  return Wire.endTransmission() == 0;
+}
+
+static bool xbrInit() {
+  xbrFound = xbrReady = false;
+  uint8_t v = 0;
+  for (int i = 0; i < 40 && !xbrFound; i++) {          // the stock allows the radar this long to wake up (40 x 10 ms)
+    if (xbrAcks() && xbrWrite(35, 0xC0) && xbrRead(35, &v) && v == 0xC0) xbrFound = true;
+    else delay(10);
+  }
+  if (!xbrFound) {
+    dlog.println(F("xbr: no I2C radar at 0x71 (normal on a unit that only has the UART radar)"));
+    return false;
+  }
+  bool ok = true;
+  for (uint8_t i = 0; i < sizeof(XBR_HEAD) / sizeof(XBR_HEAD[0]); i++) ok = ok && xbrWrite(XBR_HEAD[i].reg, XBR_HEAD[i].val);
+  const uint32_t hold = 3200UL * xbrHoldN;                            // 32 kHz ticks, 24 bits over registers 31 / 30 / 29
+  ok = ok && xbrWrite(31, (uint8_t)(hold >> 16)) && xbrWrite(30, (uint8_t)(hold >> 8)) && xbrWrite(29, (uint8_t)hold);
+  for (uint8_t i = 0; i < sizeof(XBR_TAIL) / sizeof(XBR_TAIL[0]); i++) ok = ok && xbrWrite(XBR_TAIL[i].reg, XBR_TAIL[i].val);
+  ok = ok && xbrWrite(24, (uint8_t)(xbrTh & 0xFF)) && xbrWrite(25, (uint8_t)(xbrTh >> 8)) && xbrWrite(14, xbrLight);
+  xbrReady = ok;
+  dlog.println(ok ? F("xbr: I2C radar found and programmed") : F("xbr: I2C radar found, but a register write failed"));
+  xbrStatus();
+  return ok;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Relay lines (only touched after an explicit `relay arm`)
 // ---------------------------------------------------------------------------------------------
 static const bool AUTO_ARM_RELAY = true;   // unit is assembled: arm at boot (lines start LOW)
@@ -701,7 +797,7 @@ static void sensTick() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// UI: a one-button slider switch (170 x 320 portrait).
+// UI: the slider switch from "ui ideas/5-fan-on.png" (170 x 320 portrait).
 //   A rounded card holds one big thumb at the top (ON, theme colour) or the bottom (OFF, grey).
 //   Tap the TOP half of the card: 60 min, then 30 / 20 / 10 min, then always on. Tap the BOTTOM half: off.
 //   The thumb's small text shows the countdown ("9 min left"), "Always on", or "Sens on - 10 min" when off.
@@ -1366,6 +1462,8 @@ static void printHelp() {
       "  radar               pin level + UART capture | radar stream 0|1\n"
       "  radar info          send the stock 'get info' frame 55 02 12 00 69\n"
       "  radar tx HH HH ..   send raw bytes (the checksum is yours to get right)\n"
+      "  xbr                 I2C radar (Device 1): status + registers | xbr init | xbr th N | xbr light N | xbr hold N\n"
+      "  xbr rd RR | xbr wr RR VV    raw register read / write (hex)\n"
       "  t1                  Tuya T1 capture | t1 stream 0|1 | t1 tx HH HH ..\n"
       "  meter | meter watch 0|1 | meter win MS | meter div N | meter cal KNOWN_WATTS | meter reset\n"
       "  relay on | off      the switch (same as tapping it)\n"
@@ -1384,6 +1482,8 @@ static void printPins() {
   dlog.printf("TOUCH SDA %d SCL %d addr 0x%02X 100 kHz, no INT | flipx %d flipy %d swap %d\n", PIN_TOUCH_SDA,
                 PIN_TOUCH_SCL, TOUCH_ADDR, tFlipX, tFlipY, tSwap);
   dlog.printf("RADAR UART2 9600 TX %d RX %d, presence GPIO %d\n", PIN_RADAR_TX, PIN_RADAR_RX, PIN_RADAR_OUT);
+  dlog.printf("XBR   I2C 0x%02X on the touch bus (SDA %d SCL %d), found %d ready %d\n", XBR_ADDR, PIN_TOUCH_SDA, PIN_TOUCH_SCL,
+                xbrFound, xbrReady);
   dlog.printf("T1    UART1 115200 TX %d RX %d\n", PIN_T1_TX, PIN_T1_RX);
   dlog.printf("RELAY GPIO %d / %d (armed %d)\n", PIN_RELAY1, PIN_RELAY2, relayArmed);
   dlog.printf("METER CF GPIO %d, ctrl GPIO %d, window %lu ms, scale %.3f\n", PIN_CF, PIN_CF_CTRL,
@@ -1398,6 +1498,7 @@ static void printStatus() {
                 radarLevel ? "HIGH" : "low", meterHz, meterWatts, relayArmed, relay1, relay2);
   printCap("radar uart", radarCap);
   printCap("t1 uart", t1Cap);
+  xbrStatus();
 }
 
 static void cmdInit() {
@@ -1457,6 +1558,42 @@ static void cmdRadar(String rest) {
     dlog.printf("radar: sent %d bytes\n", n);
   } else {
     dlog.println(F("usage: radar | radar stream 0|1 | radar info | radar tx HH .."));
+  }
+}
+
+static void cmdXbr(String rest) {
+  const String sub = nextToken(rest);
+  if (sub == "") {
+    xbrStatus();
+  } else if (sub == "init") {
+    xbrInit();
+  } else if (sub == "th") {
+    const long n = strtol(rest.c_str(), nullptr, 0);
+    if (n < 256 || n > 65535) { dlog.println(F("usage: xbr th 256..65535   (stock: 768 = 0x300 default, 1536 = 0x600)")); return; }
+    xbrTh = (uint16_t)n;
+    xbrInit();
+  } else if (sub == "light") {
+    const long n = strtol(rest.c_str(), nullptr, 0);
+    if (n < 0 || n > 255) { dlog.println(F("usage: xbr light 0..255   (stock default 255)")); return; }
+    xbrLight = (uint8_t)n;
+    xbrInit();
+  } else if (sub == "hold") {
+    const long n = strtol(rest.c_str(), nullptr, 0);
+    if (n < 1 || n > 255) { dlog.println(F("usage: xbr hold 1..255   (units of 100 ms, stock default 20 = 2 s)")); return; }
+    xbrHoldN = (uint8_t)n;
+    xbrInit();
+  } else if (sub == "rd") {
+    const uint8_t r = (uint8_t)strtoul(rest.c_str(), nullptr, 16);
+    uint8_t v = 0;
+    if (xbrRead(r, &v)) dlog.printf("xbr reg %02X = %02X\n", r, v);
+    else dlog.printf("xbr reg %02X: no answer\n", r);
+  } else if (sub == "wr") {
+    const String a = nextToken(rest);
+    const uint8_t r = (uint8_t)strtoul(a.c_str(), nullptr, 16);
+    const uint8_t v = (uint8_t)strtoul(rest.c_str(), nullptr, 16);
+    dlog.printf("xbr reg %02X <- %02X: %s\n", r, v, xbrWrite(r, v) ? "ok" : "no answer");
+  } else {
+    dlog.println(F("usage: xbr | xbr init | xbr th N | xbr light N | xbr hold N | xbr rd RR | xbr wr RR VV   (RR, VV in hex)"));
   }
 }
 
@@ -1584,6 +1721,7 @@ static void handleCommand(String line) {
     else if (what == "swap") tSwap = v;
     else dlog.println(F("usage: t flipx|flipy|swap 0|1"));
   } else if (c == "radar") cmdRadar(rest);
+  else if (c == "xbr") cmdXbr(rest);
   else if (c == "t1") cmdT1(rest);
   else if (c == "meter") cmdMeter(rest);
   else if (c == "relay") cmdRelay(rest);
@@ -1643,6 +1781,7 @@ void setup() {
 
   touchBegin();
   touchScan();
+  xbrInit();                        // Device 1: program the I2C radar if it answers at 0x71; harmless without it
 
   settingsLoad();                   // theme, Sens On and its run time, before the first paint
 

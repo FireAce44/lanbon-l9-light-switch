@@ -61,7 +61,8 @@ and a reboot always leaves the relay off.</div></section>
 <button class="b" onclick="cmd({cal_reset:true})">Reset</button></div>
 <div class="note">Reads watts only while a load runs through the relay. Switch a lamp or fan of known wattage on, wait a few seconds, enter its watts, press Calibrate. Saved on the switch.</div></section>
 <section class="card"><h2>Presence</h2>
-<div class="pres"><div class="pd" id="pd"></div><div><b id="pt">--</b><div class="note" id="pa" style="margin:0"></div></div></div></section>
+<div class="pres"><div class="pd" id="pd"></div><div><b id="pt">--</b><div class="note" id="pa" style="margin:0"></div></div></div>
+<div class="note" id="pk"></div></section>
 <section class="card"><h2>Lock</h2>
 <div class="row" style="margin-top:0"><button class="b" id="lk1" onclick="cmd({lock:1})">Lock ON</button>
 <button class="b" id="lk2" onclick="cmd({lock:2})">Lock OFF</button>
@@ -69,8 +70,7 @@ and a reboot always leaves the relay off.</div></section>
 <div class="note" id="lknote">Pins the relay on (a party) or off. While locked, the screen, this page, the timer and Sens On cannot change it. A reboot or a firmware update clears the lock.</div></section>
 <section class="card"><h2>Sens On &amp; theme</h2>
 <label><input type="checkbox" id="sens" onchange="cmd({sens:this.checked})"> Sens On: motion turns the relay on</label>
-<div class="row"><span class="note" style="margin:0">Stay on for</span><input type="number" id="smin" min="1" max="60" placeholder="min">
-<button class="b" onclick="setSmin()">Save minutes</button></div>
+<div class="row"><span class="note" style="margin:0">Stay on for</span><input type="number" id="smin" min="1" max="60" placeholder="min" onchange="setSmin()"></div>
 <div class="note">When on, the radar switching the relay on (while it is off) runs it for this many minutes (1 to 60). Motion keeps pushing the end out,
 so it switches off this long after the LAST motion. Switching off by hand blocks the sensor until the room has been clear for 15 s.</div>
 <div class="row"><span class="note" style="margin:0">Screen colour</span>
@@ -130,13 +130,15 @@ function paint(s){
   $('pc').textContent=s.pulses;$('cal').textContent=s.cal===1?'factory formula (uncalibrated)':'x'+s.cal.toFixed(4);
   $('pd').className='pd'+(s.presence?' on':'');$('pt').textContent=s.presence?'Presence detected':'No presence';
   $('pa').textContent=s.presence?'':(s.pres_age>=0?('Last seen '+fmt(s.pres_age)+' ago'):'');
+  $('pk').textContent=s.radar==='i2c'?'Radar: I2C, programmed at start-up':s.radar==='i2c-fail'?'Radar: I2C found but set-up failed (type xbr in the console)':'Radar: plain presence pin';
   if(document.activeElement!==$('ota'))$('ota').checked=s.ota;
   if(document.activeElement!==$('sens'))$('sens').checked=s.sens;
   if(document.activeElement!==$('smin'))$('smin').value=s.smin;
   for(let i=0;i<4;i++)$('th'+i).style.outline=(s.theme===i)?'2px solid var(--blue)':'none';
   if(document.activeElement!==$('nm')&&!$('nm').value)$('nm').value=s.name;
   $('dev').innerHTML='<b>Firmware</b><span>v'+s.fw+'</span><b>IP</b><span>'+s.ip+'</span><b>WiFi signal</b><span>'+s.rssi+' dBm</span>'+
-    '<b>IDE port</b><span>'+(s.ota?'broadcasting':'hidden')+'</span>    '<b>Uptime</b><span>'+fmt(s.up)+'</span>'+
+    '<b>IDE port</b><span>'+(s.ota?'broadcasting':'hidden')+'</span><b>Hub</b><span>'+(s.pi?'connected':'not used / not reachable')+'</span>'+
+    '<b>Uptime</b><span>'+fmt(s.up)+'</span>'+
     '<b>Free heap</b><span>'+Math.round(s.heap/1024)+' kB</span><b>Flash</b><span>'+s.flash+' MB</span>';
 }
 // The page only talks to the switch while someone is really there: tab visible AND some input within 5 minutes.

@@ -9,6 +9,10 @@
 #define WIFI_SSID "your-wifi-name"
 #define WIFI_PASS "your-wifi-password"
 
+// Optional: a home-automation hub that accepts POST /api/devices. Leave PI_HOST empty ("") to turn the heartbeat off.
+#define PI_HOST ""
+#define PI_PORT 8765
+
 // One login protects the control page, the firmware upload and the Arduino IDE network port.
 // Pick a long password. Use the same one on every switch if you want to flash them from one IDE session.
 #define OTA_ADMIN_USER "admin"

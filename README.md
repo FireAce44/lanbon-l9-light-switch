@@ -5,8 +5,8 @@ classic ESP32, not the S3 that some online guides describe). Hobby work, no warr
 safety advice. **The switch is wired to mains. Bench-test with the front board unplugged from the mains
 board, and do not connect mains until you have traced which pin drives your relay.**
 
-This is a report plus a sketch. It is not a polished product. Part 1 is what we saw on two real
-units, Part 2 is what we have not proven.
+This is a report plus a sketch. It is not a polished product. Part 1 is what we saw on three real
+units (two board variants), Part 2 is what we have not proven.
 
 ## Part 1. Confirmed on our units
 
@@ -17,12 +17,25 @@ units, Part 2 is what we have not proven.
 | MCU | ESP32-D0WD-V3 rev v3.1, in an ESP32-WROVER-IE module (u.FL socket, pigtail to a flat antenna), **16 MB flash** |
 | Display | ST7789, **170 x 320**, 16-bit colour, inverted, **column offset 35**, no reset pin |
 | Touch | FT5x06 / FT6336 on I2C, address 0x38 |
-| Presence | a radar module on UART2, plus a presence level pin |
+| Presence | a radar module on UART2, a presence level pin (GPIO 15), and on newer units an **I2C radar at address 0x71** that must be programmed first (see "Two radar variants") |
 | Power meter | pulse output (the HLW-style CF pin), watts only |
 | Extra radio | some units have a **Tuya T1-U-HL-IPEX** module with a second antenna. Our firmware does not use it |
 
-Board marking on the unit we dumped: `L9-HS_CB V3.3 20250319`. Unit 1 had the T1 spot empty, unit 2 had it fitted.
-The same firmware ran on both.
+Board marking on the unit we dumped: `L9-HS_CB V3.3 20250319`. Some units have the T1 spot empty, others have it fitted.
+One firmware build runs on all three units we have.
+
+### Two radar variants (same pins, different radar)
+
+We dumped two stock firmwares: v1.5.8 (Feb 2026) and v1.5.27 (Jul 2026). Every pin below is **identical in both**,
+including the presence pin (GPIO 15). The difference is the radar. The newer stock firmware first looks for an
+**I2C radar at address 0x71** on the touch bus and programs it with a fixed register sequence, and only falls back
+to the UART radar if nothing answers. On a unit with that radar, firmware that never programs it shows presence
+stuck on and never reacts to a person.
+
+Our sketch probes 0x71 at boot. If something answers it writes the stock sequence, if not it uses the plain pin, so
+**one build runs on both**. The `xbr` console command and the web page's Presence card say which one a unit chose.
+The register sequence and how we found it: [I2C-radar-findings.md](I2C-radar-findings.md). What each register does
+beyond that sequence is not known.
 
 ### Pin map
 
@@ -51,7 +64,7 @@ low while powering up.
   pin gave a dark screen and no picture, which looked like a dead unit. It was not.
 - **Wrong pin maps online.** The ESPHome page for the L9 describes the S3 version, and a second map in an
   openHASP thread did not match our wiring. Probe before trusting either.
-  first. `esptool read-flash 0 0x1000000` twice, compare the SHA256, then flash. Our dump read cleanly at
+  **Dump the stock flash first:** `esptool read-flash 0 0x1000000` twice, compare the SHA256, then flash. Our dump read cleanly at
   57600 baud over loose leads. 460800 dropped out.
 
 ### Flashing
@@ -73,9 +86,9 @@ secure boot were **off** on both units we looked at, so the dump is plaintext.
   starts with both low and has `relay map 1|2|3` to choose.
 - **Watts.** The stock formula is `f = count / 5.0; P = f * (5.01047 - 1e-6 * f)`, but the read interval is unknown, so
   the scale is not known. Calibrate against a load of known wattage (`meter cal <watts>`).
-- **Radar protocol.** Only the presence level pin is used. We recovered a 5-byte "get info" frame (`55 02 12 00 69`) but did not
+- **Radar protocol.** Only the presence level pin is used (plus the I2C set-up sequence above, copied from the stock firmware without knowing what each register does). We recovered a 5-byte "get info" frame (`55 02 12 00 69`) but did not
   decode the rest, and the radar part number is inferred from names.
-- **Other hardware revisions.** Two units is not a survey. A different board may differ.
+- **Other hardware revisions.** Three units is not a survey. A different board may differ.
 
 ## The firmware (this folder)
 
@@ -84,7 +97,7 @@ The sketch is in the `L9_Switch/` folder. Open `L9_Switch/L9_Switch.ino` in the 
 **Libraries:** Adafruit GFX (and its BusIO). The rest ships with the ESP32 core.
 
 **Setup**
-1. Copy `Secrets.example.h` to `Secrets.h` and fill in your Wi-Fi and a password. `Secrets.h` is in `.gitignore`.
+1. Copy `Secrets.example.h` to `Secrets.h` and fill in your Wi-Fi and a password. `Secrets.h` is in `.gitignore`. `PI_HOST` is optional: leave it `""` unless you run a hub that accepts the heartbeat described in `Web.ino`.
    The build **refuses to compile** while the placeholder values are still there.
 2. Pick the board and partition scheme above, then flash over wires.
 3. The switch names itself `l9-xxxxxx` from its MAC. Open `http://l9-xxxxxx.local/`, log in as `admin`
